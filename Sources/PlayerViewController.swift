@@ -38,6 +38,40 @@ final class PlayerViewController: UIViewController, WKNavigationDelegate, WKUIDe
       ['play', 'playing', 'pause', 'ended', 'emptied'].forEach(function (t) {
         document.addEventListener(t, report, true);
       });
+
+      // "Video paused. Continue watching?" — keep YouTube's last-activity stamp fresh,
+      // and if the dialog still appears, press "Yes" and resume.
+      setInterval(function () { window._lact = Date.now(); }, 5000);
+      var DIALOGS = 'ytm-dialog, ytm-confirm-dialog-renderer, yt-confirm-dialog-renderer, tp-yt-paper-dialog, ' +
+                    'ytm-popup-container, .dialog-container, [role="dialog"], [role="alertdialog"]';
+      var DIALOG_TEXT = /paused|continue watching|tạm dừng|tiếp tục xem/i;
+      var YES = /^(yes|có|continue|tiếp tục|tiếp tục xem)$/i;
+      window.__ytlDismiss = function () {
+        var ds = document.querySelectorAll(DIALOGS);
+        for (var i = 0; i < ds.length; i++) {
+          var d = ds[i];
+          if (!DIALOG_TEXT.test(d.innerText || d.textContent || '')) continue;
+          var btns = d.querySelectorAll('button, [role="button"], a');
+          for (var j = 0; j < btns.length; j++) {
+            var t = (btns[j].innerText || btns[j].textContent || '').trim();
+            if (YES.test(t)) {
+              btns[j].click();
+              window._lact = Date.now();
+              setTimeout(function () {
+                var v = document.querySelector('video');
+                if (v && v.paused && !v.ended) { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
+              }, 300);
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      setInterval(window.__ytlDismiss, 1000);
+      document.addEventListener('pause', function () {
+        setTimeout(window.__ytlDismiss, 200);
+        setTimeout(window.__ytlDismiss, 800);
+      }, true);
     })();
     """
 
@@ -130,6 +164,27 @@ final class PlayerViewController: UIViewController, WKNavigationDelegate, WKUIDe
             stopAutoplayWindow()
         } else if event == "ended" {
             startAutoplayWindow()
+        } else if event == "pause" && inBackground {
+            handleBackgroundPause()
+        }
+    }
+
+    // A pause while backgrounded may be the "Continue watching?" dialog. iOS suspends the app soon after
+    // audio stops, so grab a few seconds of runtime and let the page dismiss the dialog if it's there.
+    // (A normal pause from Control Center has no dialog, so nothing is clicked.)
+    private func handleBackgroundPause() {
+        var task: UIBackgroundTaskIdentifier = .invalid
+        task = UIApplication.shared.beginBackgroundTask(withName: "ytl-dismiss") {
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        for delay in [0.5, 1.5, 3.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.webView.evaluateJavaScript("window.__ytlDismiss && window.__ytlDismiss();", completionHandler: nil)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+            if task != .invalid { UIApplication.shared.endBackgroundTask(task); task = .invalid }
         }
     }
 
