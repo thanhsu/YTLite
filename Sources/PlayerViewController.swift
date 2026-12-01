@@ -92,7 +92,11 @@ final class PlayerViewController: UIViewController, WKNavigationDelegate, WKUIDe
         nc.addObserver(self, selector: #selector(didBecomeActive),
                        name: UIApplication.didBecomeActiveNotification, object: nil)
 
-        webView.load(URLRequest(url: homeURL))
+        // Load only after the ad-block rules are compiled (fast; cached after first launch).
+        AdBlock.install(on: config.userContentController) { [weak self] in
+            guard let self = self else { return }
+            self.webView.load(URLRequest(url: self.homeURL))
+        }
     }
 
     // MARK: - Background playback
