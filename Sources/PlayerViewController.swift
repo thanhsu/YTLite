@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import AVFoundation
 
 final class PlayerViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var webView: WKWebView!
@@ -29,10 +30,10 @@ final class PlayerViewController: UIViewController, WKNavigationDelegate, WKUIDe
       window.addEventListener('pagehide', block, true);
       window.addEventListener('blur', function (e) { if (e.target === window) e.stopImmediatePropagation(); }, true);
 
-      function report() {
+      function report(e) {
         var v = document.querySelector('video');
         var playing = !!(v && !v.paused && !v.ended);
-        try { window.webkit.messageHandlers.ytl.postMessage(playing); } catch (e) {}
+        try { window.webkit.messageHandlers.ytl.postMessage({ playing: playing, ev: e ? e.type : '' }); } catch (err) {}
       }
       ['play', 'playing', 'pause', 'ended', 'emptied'].forEach(function (t) {
         document.addEventListener(t, report, true);
@@ -122,8 +123,75 @@ final class PlayerViewController: UIViewController, WKNavigationDelegate, WKUIDe
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "ytl", let playing = message.body as? Bool else { return }
-        isPlaying = playing
+        guard message.name == "ytl", let body = message.body as? [String: Any] else { return }
+        isPlaying = body["playing"] as? Bool ?? false
+        let event = body["ev"] as? String ?? ""
+        if isPlaying {
+            stopAutoplayWindow()
+        } else if event == "ended" {
+            startAutoplayWindow()
+        }
+    }
+
+    // MARK: - Auto-continue to the next video
+
+    // When a video ends, keep the app alive briefly (iOS suspends a backgrounded app once audio stops),
+    // let YouTube load the next video and make sure it actually starts playing.
+    private var autoplayTimer: Timer?
+    private var autoplayStarted = Date.distantPast
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+
+    private static let autoplayJS = """
+    (function () {
+      var v = document.querySelector('video');
+      if (!v) return 'none';
+      if (v.paused && !v.ended) { var p = v.play(); if (p && p.catch) p.catch(function () {}); return 'play'; }
+      return v.ended ? 'ended' : 'playing';
+    })();
+    """
+
+    private static let nextJS = """
+    (function () {
+      var sel = ['.ytp-next-button', 'button.player-control-next', '.player-controls-next button',
+                 'button[aria-label*="Next"]', 'button[aria-label*="next"]', 'button[aria-label*="tiếp theo"]',
+                 'button[aria-label*="Tiếp theo"]'];
+      for (var i = 0; i < sel.length; i++) {
+        var b = document.querySelector(sel[i]);
+        if (b && !b.disabled) { b.click(); return true; }
+      }
+      return false;
+    })();
+    """
+
+    private func startAutoplayWindow() {
+        stopAutoplayWindow()
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "ytl-next") { [weak self] in
+            self?.stopAutoplayWindow()
+        }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        autoplayStarted = Date()
+        var triedNext = false
+        autoplayTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let elapsed = Date().timeIntervalSince(self.autoplayStarted)
+            if self.isPlaying || elapsed > 25 { self.stopAutoplayWindow(); return }
+            self.webView.evaluateJavaScript(Self.autoplayJS) { result, _ in
+                // YouTube didn't move on by itself (e.g. autoplay toggle off) → press "next".
+                if (result as? String) == "ended", elapsed > 4, !triedNext {
+                    triedNext = true
+                    self.webView.evaluateJavaScript(Self.nextJS, completionHandler: nil)
+                }
+            }
+        }
+    }
+
+    private func stopAutoplayWindow() {
+        autoplayTimer?.invalidate()
+        autoplayTimer = nil
+        if bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
     }
 
     // MARK: - Navigation
